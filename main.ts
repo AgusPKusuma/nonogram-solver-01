@@ -1,5 +1,5 @@
-// Nonogram solver: exact line solving (DP), propagation, failed-literal probing, DFS.
-// Deterministic: no clock, no randomness. Work is counted in operation units.
+// Nonogram solver v2: windowed exact line solver, propagation, root probing,
+// DFS with restarts. Deterministic: no clock, no randomness source, work counted in units.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -11,12 +11,7 @@ const BUDGET = { budget: true };
 type Puzzle = { id: string; W: number; H: number; rows: number[][]; cols: number[][] };
 
 function parseClue(s: string | undefined): number[] {
-  return (s ?? '')
-    .trim()
-    .split(/\s+/)
-    .filter((x) => x.length > 0)
-    .map(Number)
-    .filter((x) => x > 0);
+  return (s ?? '').trim().split(/\s+/).filter((x) => x.length > 0).map(Number).filter((x) => x > 0);
 }
 
 function load(id: string): Puzzle {
@@ -63,19 +58,43 @@ function solve(p: Puzzle, limit: number, st: { used: number }): Int8Array | null
   for (const c of clues) if (c.length > maxK) maxK = c.length;
   const M = Math.max(W, H) + 2;
   const grid = new Int8Array(N);
-  const pre = new Uint8Array((maxK + 2) * M);
-  const suf = new Uint8Array((maxK + 2) * M);
-  const ne = new Int32Array(M);
-  const nn = new Int32Array(M);
-  const diff = new Int32Array(M);
+  const offs: Int32Array[] = [];
+  const slackOf = new Int32Array(L);
+  for (let l = 0; l < L; l++) {
+    const cl = clues[l]!;
+    const n = l < H ? W : H;
+    const a = new Int32Array(cl.length + 1);
+    let s = 0;
+    for (let j = 0; j < cl.length; j++) {
+      a[j] = s;
+      s += cl[j]! + 1;
+    }
+    a[cl.length] = s;
+    offs.push(a);
+    slackOf[l] = cl.length === 0 ? 0 : n - (s - 1);
+  }
+  const SW = Math.max(W, H) + 1;
+  const fw = new Uint8Array((maxK + 1) * SW);
+  const bw = new Uint8Array((maxK + 1) * SW);
+  const lt = new Int16Array((maxK + 1) * SW);
+  const ft = new Int16Array((maxK + 1) * SW);
   const buf = new Int8Array(M);
-  const lastChanged = new Int32Array(L);
-  const probedAt = new Int32Array(N).fill(-1);
-  const score = new Float64Array(N);
+  const P1 = new Int32Array(M + 1);
+  const P2 = new Int32Array(M + 1);
+  const diff = new Int32Array(M + 2);
   const dirty = new Uint8Array(L);
   const queue: number[] = [];
   let qh = 0;
   const trail: number[] = [];
+  const lastChanged = new Int32Array(L);
+  const probedAt = new Int32Array(N).fill(-1);
+  const score = new Float64Array(N);
+  const sz1 = new Int32Array(N);
+  const sz2 = new Int32Array(N);
+  let SC = 1;
+  let VO = 0;
+  let attemptEnd = Infinity;
+  const ATT = { att: true };
   let probing = false;
   let tick = 0;
 
@@ -108,124 +127,188 @@ function solve(p: Puzzle, limit: number, st: { used: number }): Int8Array | null
     const n = isRow ? W : H;
     const cl = clues[l]!;
     const k = cl.length;
-    st.used += n * (k + 1) * 2 + n;
-    if (st.used > limit) throw BUDGET;
-    const n1 = n + 1;
-    if (isRow) {
-      const b = l * W;
-      for (let i = 0; i < n; i++) buf[i] = grid[b + i]!;
-    } else {
-      const c = l - H;
-      for (let i = 0; i < n; i++) buf[i] = grid[i * W + c]!;
-    }
-    // run lengths of non-empty cells
-    ne[0] = 0;
-    for (let i = 1; i <= n; i++) ne[i] = buf[i - 1] !== 2 ? ne[i - 1]! + 1 : 0;
-    nn[n] = 0;
-    for (let i = n - 1; i >= 0; i--) nn[i] = buf[i] !== 2 ? nn[i + 1]! + 1 : 0;
-    // prefix table
-    pre[0] = 1;
-    for (let i = 1; i <= n; i++) pre[i] = pre[i - 1]! && buf[i - 1] !== 1 ? 1 : 0;
-    for (let j = 1; j <= k; j++) {
-      const len = cl[j - 1]!;
-      const base = j * n1;
-      const pb = (j - 1) * n1;
-      pre[base] = 0;
-      for (let i = 1; i <= n; i++) {
-        let v = 0;
-        if (buf[i - 1] !== 1 && pre[base + i - 1]) v = 1;
-        else if (i >= len && ne[i]! >= len) {
-          const s = i - len;
-          if (j === 1) {
-            if (pre[s]) v = 1;
-          } else if (s >= 1 && buf[s - 1] !== 1 && pre[pb + s - 1]) v = 1;
-        }
-        pre[base + i] = v;
-      }
-    }
-    if (!pre[k * n1 + n]) return false;
-    // suffix table
-    {
-      const base = k * n1;
-      suf[base + n] = 1;
-      for (let i = n - 1; i >= 0; i--) suf[base + i] = suf[base + i + 1]! && buf[i] !== 1 ? 1 : 0;
-    }
-    for (let j = k - 1; j >= 0; j--) {
-      const len = cl[j]!;
-      const base = j * n1;
-      const nb = (j + 1) * n1;
-      suf[base + n] = 0;
-      for (let i = n - 1; i >= 0; i--) {
-        let v = 0;
-        if (buf[i] !== 1 && suf[base + i + 1]) v = 1;
-        else if (nn[i]! >= len) {
-          const e = i + len;
-          if (e === n) {
-            if (suf[nb + n]) v = 1;
-          } else if (buf[e] !== 1 && suf[nb + e + 1]) v = 1;
-        }
-        suf[base + i] = v;
-      }
-    }
-    // can-fill via difference array
-    for (let i = 0; i <= n; i++) diff[i] = 0;
-    for (let j = 0; j < k; j++) {
-      const len = cl[j]!;
-      const pb = j * n1;
-      const nb = (j + 1) * n1;
-      for (let s = 0; s + len <= n; s++) {
-        if (nn[s]! < len) continue;
-        const e = s + len;
-        const left = s === 0 ? pre[pb] : buf[s - 1] !== 1 && pre[pb + s - 1];
-        if (!left) continue;
-        const right = e === n ? suf[nb + n] : buf[e] !== 1 && suf[nb + e + 1];
-        if (!right) continue;
-        diff[s]!++;
-        diff[e]!--;
-      }
-    }
-    let cover = 0;
-    const rowBase = l * W;
-    const col = l - H;
+    const base0 = isRow ? l * W : l - H;
+    const stride = isRow ? 1 : W;
+    let unknown = 0;
+    P1[0] = 0;
+    P2[0] = 0;
     for (let i = 0; i < n; i++) {
-      cover += diff[i]!;
-      if (buf[i] !== 0) continue;
-      const canFill = cover > 0;
-      let canEmpty = false;
-      for (let j = 0; j <= k; j++) {
-        if (pre[j * n1 + i] && suf[j * n1 + i + 1]) {
-          canEmpty = true;
+      const v = grid[base0 + i * stride]!;
+      buf[i] = v;
+      if (v === 0) unknown++;
+      P1[i + 1] = P1[i]! + (v === 1 ? 1 : 0);
+      P2[i + 1] = P2[i]! + (v === 2 ? 1 : 0);
+    }
+    if (k === 0) {
+      if (P1[n]! > 0) return false;
+      st.used += n;
+      if (unknown === 0) return true;
+      for (let i = 0; i < n; i++) if (buf[i] === 0) setCell(base0 + i * stride, 2);
+      return true;
+    }
+    const sl = slackOf[l]!;
+    const w = sl + 1;
+    st.used += k * w * 3 + n;
+    if (st.used > limit) throw BUDGET;
+    const a = offs[l]!;
+    // forward
+    {
+      let any = false;
+      {
+        const len = cl[0]!;
+        for (let d = 0; d <= sl; d++) {
+          const s = d;
+          const e = s + len;
+          fw[d] = P2[e]! - P2[s]! === 0 && P1[s]! === 0 ? 1 : 0;
+        }
+      }
+      for (let j = 1; j < k; j++) {
+        const len = cl[j]!;
+        const aj = a[j]!;
+        const pe = a[j]! - 1;
+        const pb = (j - 1) * SW;
+        const cb = j * SW;
+        let last = -1;
+        any = false;
+        for (let d = 0; d <= sl; d++) {
+          if (fw[pb + d]) last = d;
+          let v = 0;
+          if (last >= 0) {
+            const s = aj + d;
+            const e = s + len;
+            if (P2[e]! - P2[s]! === 0 && P1[s]! - P1[pe + last]! === 0) v = 1;
+          }
+          fw[cb + d] = v;
+          if (v) any = true;
+        }
+        if (!any) return false;
+      }
+      const len = cl[k - 1]!;
+      const aj = a[k - 1]!;
+      const cb = (k - 1) * SW;
+      let ok = false;
+      for (let d = 0; d <= sl; d++) {
+        if (fw[cb + d] && P1[n]! - P1[aj + d + len]! === 0) {
+          ok = true;
           break;
         }
       }
-      if (canFill && !canEmpty) setCell(isRow ? rowBase + i : i * W + col, 1);
-      else if (!canFill && canEmpty) setCell(isRow ? rowBase + i : i * W + col, 2);
-      else if (!canFill && !canEmpty) return false;
+      if (!ok) return false;
+    }
+    // backward
+    {
+      const len = cl[k - 1]!;
+      const aj = a[k - 1]!;
+      const cb = (k - 1) * SW;
+      for (let d = 0; d <= sl; d++) {
+        const s = aj + d;
+        const e = s + len;
+        bw[cb + d] = P2[e]! - P2[s]! === 0 && P1[n]! - P1[e]! === 0 ? 1 : 0;
+      }
+      for (let j = k - 2; j >= 0; j--) {
+        const lenj = cl[j]!;
+        const aj2 = a[j]!;
+        const nb = (j + 1) * SW;
+        const cb2 = j * SW;
+        const an = a[j + 1]!;
+        let first = -1;
+        for (let d = sl; d >= 0; d--) {
+          if (bw[nb + d]) first = d;
+          let v = 0;
+          if (first >= 0) {
+            const s = aj2 + d;
+            const e = s + lenj;
+            if (P2[e]! - P2[s]! === 0 && P1[an + first]! - P1[e]! === 0) v = 1;
+          }
+          bw[cb2 + d] = v;
+        }
+      }
+    }
+    if (unknown === 0) return true;
+    for (let j = 0; j < k; j++) {
+      const cb = j * SW;
+      let last = -1;
+      for (let d = 0; d <= sl; d++) {
+        if (fw[cb + d]) last = d;
+        lt[cb + d] = last;
+      }
+      let first = -1;
+      for (let d = sl; d >= 0; d--) {
+        if (bw[cb + d]) first = d;
+        ft[cb + d] = first;
+      }
+    }
+    for (let i = 0; i <= n; i++) diff[i] = 0;
+    for (let j = 0; j < k; j++) {
+      const len = cl[j]!;
+      const aj = a[j]!;
+      const cb = j * SW;
+      for (let d = 0; d <= sl; d++) {
+        if (fw[cb + d] && bw[cb + d]) {
+          diff[aj + d]!++;
+          diff[aj + d + len]!--;
+        }
+      }
+    }
+    const canE = emptyMark;
+    for (let i = 0; i < n; i++) canE[i] = 0;
+    for (let g = 0; g <= k; g++) {
+      const ag = a[g]!;
+      const lo = g === 0 ? 0 : ag - 1;
+      const hi = g === k ? n - 1 : ag + sl - 1;
+      for (let i = lo; i <= hi; i++) {
+        if (buf[i] !== 0 || canE[i]) continue;
+        const t = i - ag + 1;
+        let prevEnd = 0;
+        if (g > 0) {
+          const lm = t < sl ? t : sl;
+          if (lm < 0) continue;
+          const Lx = lt[(g - 1) * SW + lm]!;
+          if (Lx < 0) continue;
+          prevEnd = ag - 1 + Lx;
+        }
+        let nextStart = n;
+        if (g < k) {
+          const tt = t < 0 ? 0 : t;
+          if (tt > sl) continue;
+          const Rx = ft[g * SW + tt]!;
+          if (Rx < 0) continue;
+          nextStart = ag + Rx;
+        }
+        if (P1[nextStart]! - P1[prevEnd]! === 0) canE[i] = 1;
+      }
+    }
+    let cover = 0;
+    for (let i = 0; i < n; i++) {
+      cover += diff[i]!;
+      if (buf[i] !== 0) continue;
+      const cf = cover > 0;
+      const ce = canE[i] === 1;
+      if (cf && !ce) setCell(base0 + i * stride, 1);
+      else if (!cf && ce) setCell(base0 + i * stride, 2);
+      else if (!cf && !ce) return false;
     }
     return true;
   }
+  const emptyMark = new Uint8Array(M);
 
   function propagate(): boolean {
     while (qh < queue.length) {
       const l = queue[qh++]!;
       if (!dirty[l]) continue;
       dirty[l] = 0;
-      const ok = lineSolve(l);
-      if (!ok) {
+      if (!lineSolve(l)) {
         for (let q = qh; q < queue.length; q++) dirty[queue[q]!] = 0;
-        dirty[l] = 0;
         queue.length = 0;
         qh = 0;
         return false;
       }
-      dirty[l] = 0;
     }
     queue.length = 0;
     qh = 0;
     return true;
   }
 
-  // failed-literal probing to fixpoint; returns false on contradiction
   function probeAll(): boolean {
     let progress = true;
     while (progress) {
@@ -269,7 +352,8 @@ function solve(p: Puzzle, limit: number, st: { used: number }): Int8Array | null
           if (!propagate()) return false;
           progress = true;
         } else {
-          score[c] = idx1.length * n2;
+          score[c] = SC === 0 ? idx1.length * n2 : SC === 1 ? idx1.length + n2 : SC === 2 ? Math.min(idx1.length, n2) : Math.max(idx1.length, n2) + 0.001 * Math.min(idx1.length, n2);
+          sz1[c] = idx1.length; sz2[c] = n2;
           let any = false;
           for (let t = 0; t < common.length; t += 2) {
             const x = common[t]!;
@@ -288,7 +372,18 @@ function solve(p: Puzzle, limit: number, st: { used: number }): Int8Array | null
     return true;
   }
 
+  // ---- search ----
+  for (let l = 0; l < L; l++) {
+    dirty[l] = 1;
+    queue.push(l);
+  }
+  if (!propagate()) return null;
+  if (!probeAll()) return null;
+  const rootMark = trail.length;
+  const rootGrid = grid.slice();
+
   function dfs(): boolean {
+    if (st.used > attemptEnd) throw ATT;
     if (!probeAll()) return false;
     let best = -1;
     let bs = -1;
@@ -300,20 +395,44 @@ function solve(p: Puzzle, limit: number, st: { used: number }): Int8Array | null
     }
     if (best < 0) return verify(p, grid);
     const m = trail.length;
-    for (let v = 1; v <= 2; v++) {
+    const firstV = VO === 0 ? 1 : VO === 1 ? 2 : VO === 2 ? (sz1[best]! >= sz2[best]! ? 1 : 2) : (sz1[best]! >= sz2[best]! ? 2 : 1);
+    for (let q = 0; q < 2; q++) {
+      const v = q === 0 ? firstV : 3 - firstV;
       setCell(best, v);
       if (propagate() && dfs()) return true;
       undo(m);
+      queue.length = 0;
+      qh = 0;
+      dirty.fill(0);
     }
     return false;
   }
-
-  for (let l = 0; l < L; l++) {
-    dirty[l] = 1;
-    queue.push(l);
+  const CFG = [[1, 0], [2, 0], [1, 2], [3, 0], [1, 1]];
+  let att = 0;
+  let slice = 500_000_000;
+  for (;;) {
+    const cfg = CFG[att % CFG.length]!;
+    SC = cfg[0]!;
+    VO = cfg[1]!;
+    attemptEnd = st.used + slice;
+    try {
+      return dfs() ? grid : null;
+    } catch (e) {
+      if (e !== ATT) throw e;
+    }
+    probing = false;
+    undo(rootMark);
+    queue.length = 0;
+    qh = 0;
+    dirty.fill(0);
+    grid.set(rootGrid);
+    probedAt.fill(-1);
+    tick++;
+    for (let l = 0; l < L; l++) lastChanged[l] = tick;
+    att++;
+    slice = Math.floor(slice * 1.1);
+    if (att > 200) return null;
   }
-  if (!propagate()) return null;
-  return dfs() ? grid : null;
 }
 
 function render(p: Puzzle, grid: Int8Array | null): string {
@@ -336,7 +455,6 @@ function main(): void {
       // skip unreadable puzzle
     }
   }
-  // safe default first: valid all-empty grid for every puzzle
   for (const p of puzzles) {
     mkdirSync(join(O, p.id), { recursive: true });
     writeFileSync(join(O, p.id, 'solution.txt'), render(p, null));
@@ -346,7 +464,7 @@ function main(): void {
   for (let t = 0; t < order.length; t++) {
     const p = order[t]!;
     const remaining = order.length - t;
-    const limit = Math.min(pool, Math.floor((2 * pool) / (remaining + 1)));
+    const limit = remaining === 1 ? pool : Math.floor(pool / 2);
     const st = { used: 0 };
     let g: Int8Array | null = null;
     try {
